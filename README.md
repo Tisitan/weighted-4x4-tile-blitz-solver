@@ -13,26 +13,37 @@ the matching `.out` file in `MAKEFUN_OUTPUT_DIR` (default `/output`).
 Complement one colour of a checkerboard. Each moving tile changes colour,
 so the puzzle's flip cancels out and a move becomes a four-bit permutation.
 The transformed population is the kit's complete reachability invariant.
-The program builds the 18 permutations as tables in memory once per batch.
+For each turn, the four bits in its block determine the XOR mask that
+updates the board. The program builds these small tables once per batch.
 
 ## Exact search
 
-A* uses integer cost buckets. For a lower bound, split the board into two
-halves of eight cells. A move inside one half pays its full price there.
-A boundary move splits its price between the halves, rounding down on one
-side and up on the other. Either bit may enter from outside each half.
-Every real path projects to two allowed paths whose costs sum to its cost.
+A* uses integer cost buckets. One lower bound adds the cost to solve the
+top two rows to the cost to solve the bottom row. Only the moves touching
+each region are charged there, and no move touches both. A tile entering
+from outside a region may have either value. Every real solution therefore
+projects to allowed paths whose costs add up to its price. Exchanging top
+and bottom gives another bound, and the search takes the larger of the two.
 
-Reverse Dijkstra on each 256-state projection stops when it settles the
-starting pattern. Giving all unsettled patterns that same distance caps
-the exact distances at a constant, preserving both admissibility and
-consistency. The two capped distances add to a lower bound.
+Each two-row projection has 256 states. A reverse search starts at the
+goal pattern. It uses breadth-first search for equal prices. Otherwise,
+its A* estimate is the cheapest set of adjacent pairs covering the outer
+row bits that differ from the starting pattern, discounted by one unit
+when positive. One move can change only bits covered by its own pair on
+that row, so the estimate is consistent.
 
-The split requiring more net transfers runs first. Longer searches also
-check the perpendicular split when removing a board from the queue.
-The larger bound can delay expansion. Consistency ensures a successor's
-priority can safely be raised to its parent's priority. The threshold for
-building the second bound never terminates a search.
+When the starting pattern is settled at cost `D`, a pattern with estimate
+`p` gets its distance capped at `D - p`. For unsettled patterns, the
+priority is at least `D`, so the cap itself is a valid lower bound.
+Both the true distance and the cap are consistent in the forward
+direction, as is their minimum.
+
+Transfer counts, edge differences and crossing prices choose whether
+to start with rows or columns. Longer searches also check the perpendicular
+split when removing a board from the queue. The larger bound can delay
+expansion. Consistency lets the search raise a successor's priority to
+its parent's priority. The thresholds only control when to build the
+second set of tables.
 
 Three reverse turns can replace a turn costing at least as much. Immediate
 inverses cancel. Disjoint turns commute, so the solver skips adjacent

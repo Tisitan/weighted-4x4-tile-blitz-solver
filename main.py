@@ -2,60 +2,47 @@
 
 import gc
 import os
-from sys import byteorder
+
+SHIFTS = (0, 1, 2, 4, 5, 6, 8, 9, 10)
 
 
 def rotations():
-    # Construct the 16-bit permutation table a byte at a time. Doubling
-    # appends the outputs for boards with the next input bit set.
-    add = [bytes(range(bit, 256)) + bytes(bit) for bit in (1 << i for i in range(8))]
+    # Only the four bits in the block determine which bits change.
     tables = []
-    for corner in (0, 1, 2, 4, 5, 6, 8, 9, 10):
-        ring = [corner, corner + 1, corner + 5, corner + 4]
-        for direction in (1, -1):
-            dest = list(range(16))
-            for j, k in enumerate(ring):
-                dest[k] = ring[(j + direction) % 4]
-            packed = bytearray(131072)
-            for offset in (0, 8):
-                data = bytes(1)
-                for bit in dest:
-                    if offset <= bit < offset + 8:
-                        data += data.translate(add[bit - offset])
-                    else:
-                        data *= 2
-                lane = (offset // 8) ^ (byteorder == 'big')
-                packed[lane::2] = data
-            tables.append(memoryview(packed).cast('H'))
+    cw, ccw = [0] * 52, [0] * 52
+    for r in range(4):
+        for s in range(4):
+            x = r | (s << 4)
+            y = (x & 1) << 1 | (x & 2) << 4 | (x & 32) >> 1 | (x & 16) >> 4
+            cw[x] = ccw[y] = x ^ y
+    for k in SHIFTS:
+        for diffs in (cw, ccw):
+            tables.append((k, [v << k for v in diffs]))
     return tables
 
 
 def projection(tables):
-    # Internal rotations and boundary shifts on a two-row board.
-    # The outside tile entering the boundary can take either value.
-    options = [(i ^ 1, tables[i]) for i in range(6)]
-    for col in range(3):
-        i = 4 + col
-        mask = 3 << i
-        for direction in (0, 1):
-            if direction == 0:
-                change = [(x & ~mask) | ((x << 1) & (2 << i)) for x in range(256)]
-                bit = 1 << i
+    # A boundary turn shifts one bit sideways and brings in either
+    # bit from outside. Store reverse edges with their forward prices.
+    outer = []
+    for row in range(16):
+        arcs = []
+        for i in range(3):
+            a, b = 1 << i, 2 << i
+            if bool(row & a) != bool(row & b):
+                arcs.extend(((row ^ a, 2*i), (row ^ b, 2*i + 1),
+                             (row ^ a ^ b, 2*i), (row ^ a ^ b, 2*i + 1)))
             else:
-                change = [(x & ~mask) | ((x >> 1) & (1 << i)) for x in range(256)]
-                bit = 2 << i
-            key = 6 + 2 * col + (direction ^ 1)
-            options.extend(((key, change), (key, [x | bit for x in change])))
-    # Merge parallel arcs. Price each group just once per case.
+                arcs.extend(((row ^ b, 2*i), (row ^ a, 2*i + 1)))
+        outer.append(arcs)
+
+    # Merge parallel arcs so each group is priced just once per case.
     pairs = []
     unique = {}
-    graph = []
-    for x in range(256):
+
+    def merge(options):
         adj = {}
-        for i, change in options:
-            y = change[x]
-            if x == y:
-                continue
+        for y, i in options:
             if y in adj:
                 pair = adj[y], i
                 if pair not in unique:
@@ -63,55 +50,115 @@ def projection(tables):
                     pairs.append(pair)
                 i = unique[pair]
             adj[y] = i
-        graph.append(list(adj.items()))
-    return graph, pairs
+        return list(adj.items())
+
+    boundary = [merge([(y, i + 6) for y, i in arcs]) for arcs in outer]
+    graph = [None] * 256
+    turns = [(i ^ 1, k, diff) for i, (k, diff) in enumerate(tables[:6])]
+    for x in range(128):
+        options = [(y << 4 | (x & 15), i) for y, i in boundary[x >> 4]]
+        for i, k, diff in turns:
+            y = x ^ diff[x >> k & 51]
+            if x != y:
+                options.append((y, i))
+        graph[x] = merge(options)
+        # Complementing all the bits commutes with every turn.
+        graph[x ^ 255] = [(y ^ 255, i) for y, i in graph[x]]
+    outer = [merge(arcs) for arcs in outer]
+    return graph, pairs, outer
 
 
-def lookup(source, target, weights, graph, pairs):
-    """Reverse Dijkstra, capped at the distance of the source pattern."""
+def lookup(source, target, weights, graph):
+    """Search backwards to the source pattern and cap the remaining estimates."""
     if source == target:
         return [0] * 256
-    for i, j in pairs:
-        a, b = weights[i], weights[j]
-        weights.append(a if a < b else b)
     dist = [1601] * 256
     dist[target] = 0
-    buckets = [None] * 1601
-    buckets[0] = [target]
-    for d, layer in enumerate(buckets):
+    step = weights[0]
+    if weights.count(step) == len(weights):
+        # With a single edge price, first discovery fixes the distance.
+        queue = [target]
+        for x in queue:
+            d = dist[x] + step
+            for y, _ in graph[x]:
+                if dist[y] == 1601:
+                    if y == source:
+                        return [v if v < d else d for v in dist]
+                    dist[y] = d
+                    queue.append(y)
+
+    # Every differing bit on the outer row must be covered by a turn.
+    # Discount one unit from nonzero cover costs to break ties in A*.
+    a, b, c = min(weights[:2]), min(weights[2:4]), min(weights[4:6])
+    ab, bc = min(a, b), min(b, c)
+    cover = [0, a, ab, a, bc, a + bc, min(b, a + c), a + bc,
+             c, a + c, c + ab, a + c, c, a + c, c + ab, a + c]
+    row = source & 15
+    penalty = [cover[i ^ row] - 1 if i != row else 0 for i in range(16)]
+    potential = penalty * 16
+    first = potential[target]
+    # Labels are at most 1600, and two disjoint pairs cover any row.
+    buckets = [None] * 1800
+    buckets[first] = [target]
+    for priority in range(first, 1601):
+        layer = buckets[priority]
         if layer:
             for x in layer:
-                if dist[x] != d:
+                d = dist[x]
+                if d + potential[x] != priority:
                     continue
                 if x == source:
-                    # Unsettled patterns cost at least d. The resulting
-                    # capped distance function is still consistent.
-                    return [v if v < d else d for v in dist]
+                    # Cap in priority space, then undo the potential.
+                    caps = [d - p for p in penalty] * 16
+                    return [v if v < cap else cap for v, cap in zip(dist, caps)]
                 for y, i in graph[x]:
                     value = d + weights[i]
                     if value < dist[y]:
                         dist[y] = value
-                        if buckets[value] is None:
-                            buckets[value] = []
-                        buckets[value].append(y)
+                        k = value + potential[y]
+                        if buckets[k] is None:
+                            buckets[k] = []
+                        buckets[k].append(y)
 
 
 FLIP = [(i >> 4) | ((i & 15) << 4) for i in range(256)]
 
 
+def outer_row(target, weights, outer):
+    # If the boundary moves are free, only the outer row matters.
+    dist = [1601] * 16
+    dist[target] = 0
+    queue = [target]
+    for x in queue:
+        d = dist[x]
+        for y, i in outer[x]:
+            value = d + weights[i]
+            if value < dist[y]:
+                dist[y] = value
+                queue.append(y)
+    return dist
+
+
 def halves(start, goal, prices, graph):
-    # Charge a boundary rotation once in total, even for odd prices.
-    top = prices[:6] + [w // 2 for w in prices[6:12]]
-    low = lookup(start & 255, goal & 255, top, *graph)
-    # Reflect the bottom half vertically to reuse the same graph.
-    other = [prices[i ^ 1] for i in range(12, 18)]
-    other.extend((prices[i ^ 1] + 1) // 2 for i in range(6, 12))
-    high = lookup(FLIP[start >> 8], FLIP[goal >> 8], other, *graph)
-    return low, [high[i] for i in FLIP]
+    # Charge the full boundary price to either side. The opposite
+    # outer row can be added without charging any move twice.
+    adj, pairs, outer = graph
+    top = prices[:12]
+    # A vertical reflection exchanges clockwise and counterclockwise.
+    bottom = [prices[i ^ 1] for i in (12, 13, 14, 15, 16, 17, 6, 7, 8, 9, 10, 11)]
+    for weights in (top, bottom):
+        for i, j in pairs:
+            a, b = weights[i], weights[j]
+            weights.append(a if a < b else b)
+    low = lookup(start & 255, goal & 255, top, adj)
+    high = lookup(FLIP[start >> 8], FLIP[goal >> 8], bottom, adj)
+    north = outer_row(goal & 15, top, outer)
+    south = outer_row(goal >> 12, bottom, outer)
+    return low, [high[i] for i in FLIP], north * 16, [v for v in south for _ in range(16)]
 
 
-TRANSPOSE = [sum(((x >> i) & 1) << (i % 4 * 4 + i // 4) for i in range(8))
-             for x in range(256)]
+COLUMN = [(x & 1) | (x & 2) << 3 | (x & 4) << 6 | (x & 8) << 9 for x in range(16)]
+TRANSPOSE = [a | (b << 1) for b in COLUMN for a in COLUMN]
 
 
 def transpose(x):
@@ -124,7 +171,7 @@ def transpose_prices(prices):
 
 
 # When blocks are disjoint, choose the order with smaller last move.
-MASKS = [51 << k for k in (0, 1, 2, 4, 5, 6, 8, 9, 10) for _ in range(2)]
+MASKS = [51 << k for k in SHIFTS for _ in range(2)]
 FOLLOW = [[i for i in range(18)
            if i != (j ^ 1) and (i < j or MASKS[i] & MASKS[j])]
           for j in range(18)]
@@ -132,24 +179,32 @@ FOLLOW.append(range(18))
 
 
 def solve(start, goal, prices, tables, dist, graph, base):
-    # Try the split with more compulsory transfers first.
+    # Prefer more compulsory transfers, expensive crossings and
+    # more differences on the outer rows. This only orders the bounds.
     rows = abs((start & 255).bit_count() - (goal & 255).bit_count())
     cols = abs((start & 0x3333).bit_count() - (goal & 0x3333).bit_count())
+    delta = start ^ goal
+    rows = (80 * rows + 40 * (delta & 0xf00f).bit_count()
+            + min(prices[6:8]) + min(prices[10:12]))
+    cols = (80 * cols + 40 * (delta & 0x9999).bit_count()
+            + min(prices[2:4]) + min(prices[14:16]))
     if cols > rows:
         start, goal = transpose(start), transpose(goal)
         prices = transpose_prices(prices)
 
     # A turn can always be replaced by three opposite turns.
-    moves = [(w, tables[i], i) if w < 3 * prices[i ^ 1] else None
+    moves = [(w, *tables[i], i) if w < 3 * prices[i ^ 1] else None
              for i, w in enumerate(prices)]
     allowed = [[moves[i] for i in indices if moves[i]] for indices in FOLLOW]
-    low, high = halves(start, goal, prices, graph)
+    low, high, north, south = halves(start, goal, prices, graph)
     dist[start] = base
     queue = [None] * 1601
-    bound = low[start & 255] + high[start >> 8]
+    a, b = start & 255, start >> 8
+    bound = max(low[a] + south[b], north[a] + high[b])
     queue[bound] = [(start, base, 18)]
-    # Only the timing of the second lookup depends on this threshold.
-    budget = 128
+    # When one split looks much stronger, delay the perpendicular
+    # lookup longer. Neither threshold limits the search.
+    budget = 80 if abs(rows - cols) < 220 else 512
     for cost in range(bound, 1600):
         layer = queue[cost]
         while layer:
@@ -165,10 +220,14 @@ def solve(start, goal, prices, tables, dist, graph, base):
                 budget -= 1
                 if not budget:
                     weights = transpose_prices(prices)
-                    west, east = halves(transpose(start), transpose(goal), weights, graph)
+                    west, east, left, right = halves(
+                        transpose(start), transpose(goal), weights, graph)
             if not budget:
                 t = transpose(x)
-                k = label - base + west[t & 255] + east[t >> 8]
+                a, b = t & 255, t >> 8
+                u = west[a] + right[b]
+                v = left[a] + east[b]
+                k = label - base + (u if u > v else v)
                 if k > cost:
                     if k < 1600:
                         if queue[k] is None:
@@ -176,12 +235,15 @@ def solve(start, goal, prices, tables, dist, graph, base):
                         queue[k].append((x, label, prev))
                     continue
 
-            for weight, move, i in allowed[prev]:
-                y = move[x]
+            for weight, shift, diff, i in allowed[prev]:
+                y = x ^ diff[x >> shift & 51]
                 value = label + weight
                 if value < dist[y]:
                     dist[y] = value
-                    k = value - base + low[y & 255] + high[y >> 8]
+                    a, b = y & 255, y >> 8
+                    u = low[a] + south[b]
+                    v = north[a] + high[b]
+                    k = value - base + (u if u > v else v)
                     # After a deferral the first bound alone can point
                     # backwards. Consistency permits this priority floor.
                     if k < cost:
@@ -221,8 +283,8 @@ def main():
                 base -= 1700
                 answers.append(str(solve(start, goal, list(map(int, prices)),
                                          tables, dist, graph, base)))
-    with open(os.path.join(dst, name[:-3] + '.out'), 'w') as stream:
-        stream.write('\n'.join(answers) + '\n')
+    with open(os.path.join(dst, name[:-3] + '.out'), 'wb') as stream:
+        stream.write(('\n'.join(answers) + '\n').encode('utf-8'))
 
 
 if __name__ == '__main__':
